@@ -60,7 +60,7 @@ Validation errors return `400` with Nest's standard error body
 | PUT | `/api/users/profile` | JWT | `{ email, name? }` | `200` `{ id, email, created_at }`; `409` if the email is taken; `403` for the demo account |
 | POST | `/api/users/change-password` | JWT | `{ currentPassword, newPassword (min 8) }` | `201` `{ message }`; `400` wrong current password; `403` for the demo account |
 | GET | `/api/users/debug` | JWT | – | `200` `{ message: "Auth working", user: { sub, email } }` |
-| GET | `/api/forms` | JWT | – | `200` `Form[]` (newest first) |
+| GET | `/api/forms` | JWT | – | `200` `FormListItem[]` (newest first) |
 | POST | `/api/forms` | JWT | `{ name, description?, fields?: FieldInput[] }` | `201` `{ form: Form, fields: Field[] }` |
 | GET | `/api/forms/:id` | JWT | – | `200` `Form` |
 | PATCH | `/api/forms/:id` | JWT | `{ name?, description? }` | `200` `Form` |
@@ -79,6 +79,9 @@ Shapes (timestamps are ISO-8601 strings):
 
 ```ts
 Form       = { id, name, description, user_id, created_at }
+FormListItem = Form & { response_count, last_response_at }
+// response_count: number of submissions (0 when none)
+// last_response_at: newest submitted_at, or null when there are no submissions
 Field      = { id, form_id, label, field_type, required, options, order_number, created_at }
 FieldInput = { label, field_type, required?, options?, order_number }
 // field_type: text | email | number | checkbox | radio | dropdown | file | date

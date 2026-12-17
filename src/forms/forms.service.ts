@@ -21,11 +21,14 @@ import { SubmissionResponse } from './entities/submission-response.entity';
 import {
   FormFieldJson,
   FormJson,
+  FormListItemJson,
+  FormSubmissionStats,
   FormWithFieldsJson,
   SubmissionDetailJson,
   SubmissionJson,
   toFieldJson,
   toFormJson,
+  toFormListItemJson,
   toResponseJson,
   toSubmissionJson,
 } from './forms.serializer';
@@ -50,13 +53,14 @@ export class FormsService {
   // Forms (owner or admin)
   // ---------------------------------------------------------------------------
 
-  async getAllForms(userId: string): Promise<FormJson[]> {
+  async getAllForms(userId: string): Promise<FormListItemJson[]> {
     const isAdmin = await this.isAdmin(userId);
     const forms = await this.forms.find({
       where: isAdmin ? {} : { userId },
       order: { createdAt: 'DESC' },
     });
-    return forms.map(toFormJson);
+    const stats = await this.submissionStats(forms.map((form) => form.id));
+    return forms.map((form) => toFormListItemJson(form, stats.get(form.id)));
   }
 
   async getForm(id: string, userId: string): Promise<FormJson> {
@@ -274,6 +278,44 @@ export class FormsService {
       throw new UnauthorizedException('User not found');
     }
     return user.isAdmin;
+  }
+
+  /**
+   * Submission count and newest submission time per form, in one aggregate
+   * query. Forms without submissions are absent from the map.
+   */
+  private async submissionStats(
+    formIds: string[],
+  ): Promise<Map<string, FormSubmissionStats>> {
+    if (formIds.length === 0) return new Map();
+
+    const rows = await this.submissions
+      .createQueryBuilder('submission')
+      .select('submission.formId', 'form_id')
+      .addSelect('COUNT(*)', 'count')
+      .addSelect('MAX(submission.submittedAt)', 'last_submitted_at')
+      .where('submission.formId IN (:...formIds)', { formIds })
+      .groupBy('submission.formId')
+      .getRawMany<{
+        form_id: string;
+        count: string | number;
+        last_submitted_at: Date | string | null;
+      }>();
+
+    // COUNT(*) is a bigint, which the pg driver returns as a string; MAX() of
+    // a timestamp is a Date with pg but may be text with other drivers.
+    return new Map(
+      rows.map((row) => [
+        row.form_id,
+        {
+          count: Number(row.count),
+          lastSubmittedAt:
+            row.last_submitted_at === null
+              ? null
+              : new Date(row.last_submitted_at),
+        },
+      ]),
+    );
   }
 
   private async findFormOrFail(id: string): Promise<Form> {

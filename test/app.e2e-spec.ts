@@ -16,6 +16,11 @@ jest.mock('pg', () =>
 );
 
 const FORM_KEYS = ['created_at', 'description', 'id', 'name', 'user_id'];
+const FORM_LIST_KEYS = [
+  ...FORM_KEYS,
+  'last_response_at',
+  'response_count',
+].sort();
 const FIELD_KEYS = [
   'created_at',
   'field_type',
@@ -46,6 +51,10 @@ interface FormBody {
   name: string;
   description: string;
   user_id: string;
+}
+interface FormListItemBody extends FormBody {
+  response_count: number;
+  last_response_at: string | null;
 }
 interface FieldBody {
   id: string;
@@ -313,7 +322,13 @@ describe('Formify API (e2e)', () => {
         .set(auth(ownerToken))
         .expect(200);
       expect(mine.body).toHaveLength(1);
-      expect(keysOf((mine.body as FormBody[])[0])).toEqual(FORM_KEYS);
+      const [listed] = mine.body as FormListItemBody[];
+      expect(keysOf(listed)).toEqual(FORM_LIST_KEYS);
+      expect(listed).toEqual({
+        ...form,
+        response_count: 0,
+        last_response_at: null,
+      });
 
       const theirs = await request(http)
         .get('/api/forms')
@@ -511,6 +526,81 @@ describe('Formify API (e2e)', () => {
         .get(`/api/forms/submissions/${UNKNOWN_ID}`)
         .expect(404);
     });
+
+    it('lists each form with its response count and latest response time', async () => {
+      const submit = (formId: string, fieldId: string) =>
+        request(http)
+          .post(`/api/forms/${formId}/submit`)
+          .send({ responses: [{ field_id: fieldId, response: 'x' }] })
+          .expect(201);
+      await submit(form.id, fields[0].id);
+      await submit(form.id, fields[0].id);
+
+      const empty = await request(http)
+        .post('/api/forms')
+        .set(auth(ownerToken))
+        .send({ name: 'Not shared yet' })
+        .expect(201);
+      const theirs = await request(http)
+        .post('/api/forms')
+        .set(auth(strangerToken))
+        .send({
+          name: 'Stranger form',
+          fields: [{ label: 'Q', field_type: 'text', order_number: 1 }],
+        })
+        .expect(201);
+      const theirForm = theirs.body.form as FormBody;
+      const [theirField] = theirs.body.fields as FieldBody[];
+      await submit(theirForm.id, theirField.id);
+
+      const subs = await request(http)
+        .get(`/api/forms/${form.id}/submissions`)
+        .set(auth(ownerToken))
+        .expect(200);
+      const times = (subs.body as { submitted_at: string }[]).map(
+        (s) => s.submitted_at,
+      );
+      expect(times).toHaveLength(3);
+      const latest = new Date(
+        Math.max(...times.map((t) => new Date(t).getTime())),
+      ).toISOString();
+
+      const mine = (
+        await request(http).get('/api/forms').set(auth(ownerToken)).expect(200)
+      ).body as FormListItemBody[];
+      mine.forEach((f) => expect(keysOf(f)).toEqual(FORM_LIST_KEYS));
+      expect(mine).toEqual([
+        {
+          ...empty.body.form,
+          response_count: 0,
+          last_response_at: null,
+        },
+        { ...form, response_count: 3, last_response_at: latest },
+      ]);
+      expect(latest).toBe(times[0]);
+
+      const strangers = (
+        await request(http)
+          .get('/api/forms')
+          .set(auth(strangerToken))
+          .expect(200)
+      ).body as FormListItemBody[];
+      expect(strangers).toHaveLength(1);
+      expect(strangers[0]).toMatchObject({
+        id: theirForm.id,
+        response_count: 1,
+        last_response_at: expect.any(String),
+      });
+
+      await request(http)
+        .delete(`/api/forms/${empty.body.form.id}`)
+        .set(auth(ownerToken))
+        .expect(204);
+      await request(http)
+        .delete(`/api/forms/${theirForm.id}`)
+        .set(auth(strangerToken))
+        .expect(204);
+    });
   });
 
   describe('users', () => {
@@ -598,7 +688,7 @@ describe('Formify API (e2e)', () => {
     const demoLogin = () => request(http).post('/api/auth/demo').expect(200);
     const listForms = async (token: string) =>
       (await request(http).get('/api/forms').set(auth(token)).expect(200))
-        .body as FormBody[];
+        .body as FormListItemBody[];
 
     it('signs in to the demo account like /auth/login does', async () => {
       const res = await demoLogin();
@@ -651,6 +741,8 @@ describe('Formify API (e2e)', () => {
         const list = subs.body as { id: string; submitted_at: string }[];
         expect(list.length).toBeGreaterThanOrEqual(8);
         expect(list.length).toBeLessThanOrEqual(15);
+        expect(form.response_count).toBe(list.length);
+        expect(form.last_response_at).toBe(list[0].submitted_at);
         list.forEach((s) => {
           expect(new Date(s.submitted_at).getTime()).toBeLessThanOrEqual(
             Date.now(),

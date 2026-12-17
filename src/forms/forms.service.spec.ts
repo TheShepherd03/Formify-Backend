@@ -7,6 +7,7 @@ import {
 import { Test } from '@nestjs/testing';
 import { getDataSourceToken, getRepositoryToken } from '@nestjs/typeorm';
 import {
+  createMockQueryBuilder,
   createMockRepository,
   MockRepository,
 } from '../../test/utils/mock-repository';
@@ -22,6 +23,7 @@ const OTHER_ID = '22222222-2222-4222-8222-222222222222';
 const FORM_ID = '33333333-3333-4333-8333-333333333333';
 const FIELD_ID = '44444444-4444-4444-8444-444444444444';
 const SUBMISSION_ID = '55555555-5555-4555-8555-555555555555';
+const SECOND_FORM_ID = '66666666-6666-4666-8666-666666666666';
 const now = new Date('2026-01-01T00:00:00.000Z');
 
 const formEntity = (overrides: Partial<Form> = {}): Form => ({
@@ -109,6 +111,7 @@ describe('FormsService', () => {
     it('returns only the caller’s forms, newest first, as snake_case JSON', async () => {
       asUser();
       forms.find!.mockResolvedValue([formEntity()]);
+      submissions.createQueryBuilder!.mockReturnValue(createMockQueryBuilder());
 
       await expect(service.getAllForms(OWNER_ID)).resolves.toEqual([
         {
@@ -117,6 +120,8 @@ describe('FormsService', () => {
           description: 'About you',
           user_id: OWNER_ID,
           created_at: now,
+          response_count: 0,
+          last_response_at: null,
         },
       ]);
       expect(forms.find).toHaveBeenCalledWith({
@@ -125,14 +130,94 @@ describe('FormsService', () => {
       });
     });
 
+    it('adds response counts and latest response times from one aggregate query', async () => {
+      asUser();
+      const empty = formEntity({ id: SECOND_FORM_ID, name: 'Empty' });
+      forms.find!.mockResolvedValue([empty, formEntity()]);
+      // The pg driver returns COUNT(*) (a bigint) as a string.
+      const builder = createMockQueryBuilder([
+        {
+          form_id: FORM_ID,
+          count: '3',
+          last_submitted_at: new Date('2026-01-03T10:00:00.000Z'),
+        },
+      ]);
+      submissions.createQueryBuilder!.mockReturnValue(builder);
+
+      const result = await service.getAllForms(OWNER_ID);
+
+      expect(result).toEqual([
+        expect.objectContaining({
+          id: SECOND_FORM_ID,
+          response_count: 0,
+          last_response_at: null,
+        }),
+        expect.objectContaining({
+          id: FORM_ID,
+          response_count: 3,
+          last_response_at: '2026-01-03T10:00:00.000Z',
+        }),
+      ]);
+      expect(submissions.createQueryBuilder).toHaveBeenCalledTimes(1);
+      expect(builder.where).toHaveBeenCalledWith(
+        'submission.formId IN (:...formIds)',
+        { formIds: [SECOND_FORM_ID, FORM_ID] },
+      );
+      expect(builder.groupBy).toHaveBeenCalledWith('submission.formId');
+      expect(submissions.find).not.toHaveBeenCalled();
+    });
+
+    it('accepts numeric counts and text timestamps from other drivers', async () => {
+      asUser();
+      forms.find!.mockResolvedValue([formEntity()]);
+      submissions.createQueryBuilder!.mockReturnValue(
+        createMockQueryBuilder([
+          {
+            form_id: FORM_ID,
+            count: 2,
+            last_submitted_at: '2026-01-02 08:30:00.123456+00',
+          },
+        ]),
+      );
+
+      await expect(service.getAllForms(OWNER_ID)).resolves.toEqual([
+        expect.objectContaining({
+          response_count: 2,
+          last_response_at: '2026-01-02T08:30:00.123Z',
+        }),
+      ]);
+    });
+
     it('returns every form for an admin', async () => {
       asUser(true);
-      forms.find!.mockResolvedValue([]);
+      forms.find!.mockResolvedValue([
+        formEntity(),
+        formEntity({ id: SECOND_FORM_ID, userId: OTHER_ID }),
+      ]);
+      const builder = createMockQueryBuilder([
+        { form_id: SECOND_FORM_ID, count: '1', last_submitted_at: now },
+      ]);
+      submissions.createQueryBuilder!.mockReturnValue(builder);
 
-      await service.getAllForms(OWNER_ID);
+      const result = await service.getAllForms(OWNER_ID);
       expect(forms.find).toHaveBeenCalledWith(
         expect.objectContaining({ where: {} }),
       );
+      expect(builder.where).toHaveBeenCalledWith(expect.any(String), {
+        formIds: [FORM_ID, SECOND_FORM_ID],
+      });
+      expect(result.map((f) => [f.user_id, f.response_count])).toEqual([
+        [OWNER_ID, 0],
+        [OTHER_ID, 1],
+      ]);
+    });
+
+    it('skips the statistics query when there are no forms', async () => {
+      asUser();
+      forms.find!.mockResolvedValue([]);
+
+      await expect(service.getAllForms(OWNER_ID)).resolves.toEqual([]);
+      expect(submissions.createQueryBuilder).not.toHaveBeenCalled();
     });
 
     it('rejects a token whose user no longer exists', async () => {

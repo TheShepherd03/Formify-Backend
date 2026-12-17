@@ -17,6 +17,19 @@ export interface FormJson {
   created_at: Date;
 }
 
+/** A form in the `GET /forms` list, with its submission statistics. */
+export interface FormListItemJson extends FormJson {
+  response_count: number;
+  /** ISO-8601 time of the newest submission, or null when there is none. */
+  last_response_at: string | null;
+}
+
+/** Aggregated submissions of one form. */
+export interface FormSubmissionStats {
+  count: number;
+  lastSubmittedAt: Date | null;
+}
+
 export interface FormFieldJson {
   id: string;
   form_id: string;
@@ -58,6 +71,15 @@ export const toFormJson = (form: Form): FormJson => ({
   description: form.description,
   user_id: form.userId,
   created_at: form.createdAt,
+});
+
+export const toFormListItemJson = (
+  form: Form,
+  stats?: FormSubmissionStats,
+): FormListItemJson => ({
+  ...toFormJson(form),
+  response_count: stats?.count ?? 0,
+  last_response_at: stats?.lastSubmittedAt?.toISOString() ?? null,
 });
 
 export const toFieldJson = (field: FormField): FormFieldJson => ({
