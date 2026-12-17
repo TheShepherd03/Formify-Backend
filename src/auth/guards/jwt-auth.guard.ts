@@ -1,15 +1,13 @@
-import { Injectable, ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 
 @Injectable()
 export class JwtAuthGuard extends AuthGuard('jwt') {
-  canActivate(context: ExecutionContext) {
-    return super.canActivate(context);
-  }
-
-  handleRequest(err, user, info) {
+  handleRequest<TUser>(err: unknown, user: TUser | false): TUser {
     if (err || !user) {
-      throw err || new UnauthorizedException('Authentication failed');
+      throw err instanceof Error
+        ? err
+        : new UnauthorizedException('Authentication failed');
     }
     return user;
   }

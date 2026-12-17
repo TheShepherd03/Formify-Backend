@@ -1,15 +1,11 @@
-import { IsString, IsOptional, IsBoolean, IsNumber, IsEnum } from 'class-validator';
-
-enum FieldType {
-  TEXT = 'text',
-  EMAIL = 'email',
-  NUMBER = 'number',
-  CHECKBOX = 'checkbox',
-  RADIO = 'radio',
-  DROPDOWN = 'dropdown',
-  FILE = 'file',
-  DATE = 'date'
-}
+import {
+  IsBoolean,
+  IsEnum,
+  IsNumber,
+  IsOptional,
+  IsString,
+} from 'class-validator';
+import { FieldType } from '../entities/form-field.entity';
 
 export class CreateFormFieldDto {
   @IsString()
@@ -22,9 +18,10 @@ export class CreateFormFieldDto {
   @IsOptional()
   required?: boolean = false;
 
+  /** Comma-separated choices for radio / checkbox / dropdown fields. */
   @IsString()
   @IsOptional()
-  options?: string;
+  options?: string | null;
 
   @IsNumber()
   order_number: number;

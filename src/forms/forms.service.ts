@@ -1,492 +1,340 @@
-import { Injectable, NotFoundException, Logger, BadRequestException, InternalServerErrorException, ForbiddenException } from '@nestjs/common';
-import { DatabaseService } from '../database/database.service';
-import { CreateFormDto } from './dto/create-form.dto';
-import { UpdateFormDto } from './dto/update-form.dto';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
+import { DataSource, In, Repository } from 'typeorm';
+import { isValidId } from '../common/uuid';
+import { User } from '../users/entities/user.entity';
 import { CreateFormFieldDto } from './dto/create-form-field.dto';
+import { CreateFormDto } from './dto/create-form.dto';
 import { SubmitFormDto } from './dto/submit-form.dto';
-import { Form } from './entities/form.entity';
+import { UpdateFormFieldDto } from './dto/update-form-field.dto';
+import { UpdateFormDto } from './dto/update-form.dto';
 import { FormField } from './entities/form-field.entity';
 import { FormSubmission } from './entities/form-submission.entity';
+import { Form } from './entities/form.entity';
 import { SubmissionResponse } from './entities/submission-response.entity';
+import {
+  FormFieldJson,
+  FormJson,
+  FormWithFieldsJson,
+  SubmissionDetailJson,
+  SubmissionJson,
+  toFieldJson,
+  toFormJson,
+  toResponseJson,
+  toSubmissionJson,
+} from './forms.serializer';
+
+const FIELD_ORDER = { orderNumber: 'ASC', createdAt: 'ASC' } as const;
 
 @Injectable()
 export class FormsService {
-  private readonly logger = new Logger(FormsService.name);
+  constructor(
+    @InjectRepository(Form) private readonly forms: Repository<Form>,
+    @InjectRepository(FormField)
+    private readonly fields: Repository<FormField>,
+    @InjectRepository(FormSubmission)
+    private readonly submissions: Repository<FormSubmission>,
+    @InjectRepository(SubmissionResponse)
+    private readonly responses: Repository<SubmissionResponse>,
+    @InjectRepository(User) private readonly users: Repository<User>,
+    @InjectDataSource() private readonly dataSource: DataSource,
+  ) {}
 
-  constructor(private readonly databaseService: DatabaseService) {}
+  // ---------------------------------------------------------------------------
+  // Forms (owner or admin)
+  // ---------------------------------------------------------------------------
 
-  async createForm(createFormDto: CreateFormDto, userId: string): Promise<Form> {
-    this.logger.log(`Creating form with data: ${JSON.stringify(createFormDto)} for user: ${userId}`);
-    
-    // Ensure we have valid data
-    if (!createFormDto) {
-      throw new BadRequestException('Form data is required');
-    }
-    
-    if (!createFormDto.name) {
-      throw new BadRequestException('Form name is required');
-    }
-    
-    // Create form without fields first
-    const formToCreate = {
-      name: createFormDto.name,
-      description: createFormDto.description || '',
-      user_id: userId
-    };
-    
-    this.logger.log(`Inserting form into database: ${JSON.stringify(formToCreate)}`);
-    
-    const { data, error } = await this.databaseService.client
-      .from('forms')
-      .insert(formToCreate)
-      .select()
-      .single();
-
-    if (error) {
-      this.logger.error(`Failed to create form: ${error.message}`);
-      throw new InternalServerErrorException(`Failed to create form: ${error.message}`);
-    }
-
-    this.logger.log(`Form created successfully: ${JSON.stringify(data)}`);
-    return data;
+  async getAllForms(userId: string): Promise<FormJson[]> {
+    const isAdmin = await this.isAdmin(userId);
+    const forms = await this.forms.find({
+      where: isAdmin ? {} : { userId },
+      order: { createdAt: 'DESC' },
+    });
+    return forms.map(toFormJson);
   }
 
-  async getForm(id: string, userId: string): Promise<Form> {
-    // First check if user is admin
-    const { data: user, error: userError } = await this.databaseService.client
-      .from('users')
-      .select('is_admin')
-      .eq('id', userId)
-      .single();
-
-    if (userError) {
-      this.logger.error(`Failed to fetch user: ${userError.message}`);
-      throw new InternalServerErrorException(`Failed to fetch user: ${userError.message}`);
-    }
-
-    const { data, error } = await this.databaseService.client
-      .from('forms')
-      .select('*')
-      .eq('id', id)
-      .single();
-
-    if (error || !data) {
-      this.logger.error(`Failed to fetch form: ${error?.message}`);
-      throw new NotFoundException(`Form with ID ${id} not found`);
-    }
-
-    // Check if user has access to this form
-    if (!user.is_admin && data.user_id !== userId) {
-      throw new ForbiddenException('You do not have access to this form');
-    }
-
-    return data;
+  async getForm(id: string, userId: string): Promise<FormJson> {
+    return toFormJson(await this.findAccessibleForm(id, userId));
   }
 
-  async getAllForms(userId: string): Promise<Form[]> {
-    // First check if user is admin
-    const { data: user, error: userError } = await this.databaseService.client
-      .from('users')
-      .select('is_admin')
-      .eq('id', userId)
-      .single();
+  async createForm(
+    dto: CreateFormDto,
+    userId: string,
+  ): Promise<FormWithFieldsJson> {
+    return this.dataSource.transaction(async (manager) => {
+      const form = await manager.save(
+        manager.create(Form, {
+          name: dto.name,
+          description: dto.description ?? '',
+          userId,
+        }),
+      );
 
-    if (userError) {
-      this.logger.error(`Failed to fetch user: ${userError.message}`);
-      throw new InternalServerErrorException(`Failed to fetch user: ${userError.message}`);
-    }
+      const fields = await manager.save(
+        (dto.fields ?? []).map((field) =>
+          manager.create(FormField, this.fieldFromDto(form.id, field)),
+        ),
+      );
 
-    // If admin, get all forms, otherwise get only user's forms
-    const query = this.databaseService.client
-      .from('forms')
-      .select('*')
-      .order('created_at', { ascending: false });
+      return {
+        form: toFormJson(form),
+        fields: fields.sort(byFieldOrder).map(toFieldJson),
+      };
+    });
+  }
 
-    if (!user.is_admin) {
-      query.eq('user_id', userId);
-    }
-
-    const { data, error } = await query;
-
-    if (error) {
-      this.logger.error(`Failed to fetch forms: ${error.message}`);
-      throw new InternalServerErrorException(`Failed to fetch forms: ${error.message}`);
-    }
-
-    return data || [];
+  async updateForm(
+    id: string,
+    dto: UpdateFormDto,
+    userId: string,
+  ): Promise<FormJson> {
+    const form = await this.findAccessibleForm(id, userId);
+    if (dto.name !== undefined) form.name = dto.name;
+    if (dto.description !== undefined) form.description = dto.description;
+    return toFormJson(await this.forms.save(form));
   }
 
   async deleteForm(id: string, userId: string): Promise<void> {
-    // First check if user has access to this form
-    const form = await this.getForm(id, userId);
-
-    const { error } = await this.databaseService.client
-      .from('forms')
-      .delete()
-      .eq('id', id);
-
-    if (error) {
-      this.logger.error(`Failed to delete form: ${error.message}`);
-      throw new InternalServerErrorException(`Failed to delete form: ${error.message}`);
-    }
+    const form = await this.findAccessibleForm(id, userId);
+    await this.forms.delete({ id: form.id });
   }
 
-  async updateForm(id: string, updateFormDto: UpdateFormDto, userId: string): Promise<Form> {
-    // First check if user has access to this form
-    const form = await this.getForm(id, userId);
-
-    const { data, error } = await this.databaseService.client
-      .from('forms')
-      .update(updateFormDto)
-      .eq('id', id)
-      .select()
-      .single();
-
-    if (error) {
-      this.logger.error(`Failed to update form: ${error.message}`);
-      throw new InternalServerErrorException(`Failed to update form: ${error.message}`);
-    }
-
-    return data;
+  async getFormWithFields(
+    id: string,
+    userId: string,
+  ): Promise<FormWithFieldsJson> {
+    const form = await this.findAccessibleForm(id, userId);
+    return { form: toFormJson(form), fields: await this.listFields(form.id) };
   }
 
-  async addFieldToForm(formId: string, createFieldDto: CreateFormFieldDto, userId: string): Promise<FormField> {
-    // First check if user has access to this form
-    const form = await this.getForm(formId, userId);
+  // ---------------------------------------------------------------------------
+  // Fields (owner or admin)
+  // ---------------------------------------------------------------------------
 
-    const fieldData = {
-      ...createFieldDto,
-      form_id: formId,
-    };
-
-    const { data, error } = await this.databaseService.client
-      .from('form_fields')
-      .insert(fieldData)
-      .select()
-      .single();
-
-    if (error) {
-      this.logger.error(`Failed to add field to form: ${error.message}`);
-      throw new InternalServerErrorException(`Failed to add field to form: ${error.message}`);
-    }
-
-    return data;
+  async getFormFields(id: string, userId: string): Promise<FormFieldJson[]> {
+    const form = await this.findAccessibleForm(id, userId);
+    return this.listFields(form.id);
   }
 
-  async getFormWithFields(id: string, userId: string): Promise<{ form: Form; fields: FormField[] }> {
-    // First check if user has access to this form
-    const form = await this.getForm(id, userId);
+  async addFieldToForm(
+    formId: string,
+    dto: CreateFormFieldDto,
+    userId: string,
+  ): Promise<FormFieldJson> {
+    const form = await this.findAccessibleForm(formId, userId);
+    const field = await this.fields.save(
+      this.fields.create(this.fieldFromDto(form.id, dto)),
+    );
+    return toFieldJson(field);
+  }
 
-    const { data: fields, error } = await this.databaseService.client
-      .from('form_fields')
-      .select('*')
-      .eq('form_id', id)
-      .order('order_number', { ascending: true });
+  async updateField(
+    formId: string,
+    fieldId: string,
+    dto: UpdateFormFieldDto,
+    userId: string,
+  ): Promise<FormFieldJson> {
+    const field = await this.findFieldOfForm(formId, fieldId, userId);
+    if (dto.label !== undefined) field.label = dto.label;
+    if (dto.field_type !== undefined) field.fieldType = dto.field_type;
+    if (dto.required !== undefined) field.required = dto.required;
+    if (dto.options !== undefined) field.options = dto.options;
+    if (dto.order_number !== undefined) field.orderNumber = dto.order_number;
+    return toFieldJson(await this.fields.save(field));
+  }
 
-    if (error) {
-      this.logger.error(`Failed to fetch form fields: ${error.message}`);
-      throw new InternalServerErrorException(`Failed to fetch form fields: ${error.message}`);
+  async deleteField(
+    formId: string,
+    fieldId: string,
+    userId: string,
+  ): Promise<void> {
+    const field = await this.findFieldOfForm(formId, fieldId, userId);
+    await this.fields.delete({ id: field.id });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Public endpoints (no authentication)
+  // ---------------------------------------------------------------------------
+
+  async getPublicForm(id: string): Promise<FormWithFieldsJson> {
+    const form = await this.findFormOrFail(id);
+    return { form: toFormJson(form), fields: await this.listFields(form.id) };
+  }
+
+  async submitPublicForm(
+    formId: string,
+    dto: SubmitFormDto,
+  ): Promise<SubmissionJson> {
+    const form = await this.findFormOrFail(formId);
+
+    const fieldIds = [...new Set(dto.responses.map((r) => r.field_id))];
+    const validIds = fieldIds.filter(isValidId);
+    const knownFields =
+      validIds.length > 0
+        ? await this.fields.find({
+            where: { formId: form.id, id: In(validIds) },
+            select: { id: true },
+          })
+        : [];
+    const known = new Set(knownFields.map((field) => field.id));
+    const unknown = fieldIds.filter((id) => !known.has(id));
+    if (unknown.length > 0) {
+      throw new BadRequestException(
+        `Field(s) ${unknown.join(', ')} do not belong to form ${form.id}`,
+      );
     }
+
+    return this.dataSource.transaction(async (manager) => {
+      const submission = await manager.save(
+        manager.create(FormSubmission, { formId: form.id }),
+      );
+      await manager.save(
+        dto.responses.map((r) =>
+          manager.create(SubmissionResponse, {
+            submissionId: submission.id,
+            fieldId: r.field_id,
+            response: r.response,
+          }),
+        ),
+      );
+      return toSubmissionJson(submission);
+    });
+  }
+
+  /**
+   * Public by design in the original API: the confirmation page shown to an
+   * anonymous respondent loads its own submission by its (unguessable) id.
+   */
+  async getPublicSubmission(id: string): Promise<SubmissionDetailJson> {
+    const submission = isValidId(id)
+      ? await this.submissions.findOne({
+          where: { id },
+          relations: { form: true },
+        })
+      : null;
+    if (!submission?.form) {
+      throw new NotFoundException(`Submission with ID ${id} not found`);
+    }
+
+    const responses = await this.responses.find({
+      where: { submissionId: submission.id },
+      relations: { field: true },
+      order: { field: FIELD_ORDER },
+    });
 
     return {
-      form,
-      fields: fields || [],
+      submission: {
+        ...toSubmissionJson(submission),
+        forms: toFormJson(submission.form),
+      },
+      responses: responses
+        .filter((response) => response.field)
+        .map((response) => ({
+          ...toResponseJson(response),
+          form_fields: toFieldJson(response.field!),
+        })),
     };
   }
-  
-  async getPublicForm(id: string): Promise<{ form: Form; fields: FormField[] }> {
-    const { data, error } = await this.databaseService.client
-      .from('forms')
-      .select('*')
-      .eq('id', id)
-      .single();
 
-    if (error || !data) {
-      this.logger.error(`Failed to fetch form: ${error?.message}`);
+  // ---------------------------------------------------------------------------
+  // Submissions (owner or admin)
+  // ---------------------------------------------------------------------------
+
+  async getFormSubmissions(
+    formId: string,
+    userId: string,
+  ): Promise<SubmissionJson[]> {
+    const form = await this.findAccessibleForm(formId, userId);
+    const submissions = await this.submissions.find({
+      where: { formId: form.id },
+      order: { submittedAt: 'DESC' },
+    });
+    return submissions.map(toSubmissionJson);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+
+  private async isAdmin(userId: string): Promise<boolean> {
+    const user = isValidId(userId)
+      ? await this.users.findOne({
+          where: { id: userId },
+          select: { id: true, isAdmin: true },
+        })
+      : null;
+    if (!user) {
+      // The token is valid but its user no longer exists.
+      throw new UnauthorizedException('User not found');
+    }
+    return user.isAdmin;
+  }
+
+  private async findFormOrFail(id: string): Promise<Form> {
+    const form = isValidId(id)
+      ? await this.forms.findOne({ where: { id } })
+      : null;
+    if (!form) {
       throw new NotFoundException(`Form with ID ${id} not found`);
     }
-
-    const { data: fields, error: fieldsError } = await this.databaseService.client
-      .from('form_fields')
-      .select('*')
-      .eq('form_id', id)
-      .order('order_number', { ascending: true });
-
-    if (fieldsError) {
-      this.logger.error(`Failed to fetch form fields: ${fieldsError.message}`);
-      throw new InternalServerErrorException(`Failed to fetch form fields: ${fieldsError.message}`);
-    }
-
-    return {
-      form: data,
-      fields: fields || [],
-    };
+    return form;
   }
 
-  async getFormFields(id: string, userId: string): Promise<FormField[]> {
-    // First check if user has access to this form
-    await this.getForm(id, userId);
-
-    const { data: fields, error } = await this.databaseService.client
-      .from('form_fields')
-      .select('*')
-      .eq('form_id', id)
-      .order('order_number', { ascending: true });
-
-    if (error) {
-      this.logger.error(`Failed to fetch form fields: ${error.message}`);
-      throw new InternalServerErrorException(`Failed to fetch form fields: ${error.message}`);
+  private async findAccessibleForm(id: string, userId: string): Promise<Form> {
+    const isAdmin = await this.isAdmin(userId);
+    const form = await this.findFormOrFail(id);
+    if (!isAdmin && form.userId !== userId) {
+      throw new ForbiddenException('You do not have access to this form');
     }
-
-    return fields || [];
+    return form;
   }
 
-  async submitForm(formId: string, submitFormDto: SubmitFormDto, userId: string): Promise<FormSubmission> {
-    // First check if user has access to this form
-    const form = await this.getForm(formId, userId);
-
-    // Start a transaction
-    // Create submission
-    const { data: submission, error: submissionError } = await this.databaseService.client
-      .from('form_submissions')
-      .insert({ form_id: formId })
-      .select()
-      .single();
-
-    if (submissionError) {
-      this.logger.error(`Failed to create form submission: ${submissionError.message}`);
-      throw new InternalServerErrorException(`Failed to create form submission: ${submissionError.message}`);
+  private async findFieldOfForm(
+    formId: string,
+    fieldId: string,
+    userId: string,
+  ): Promise<FormField> {
+    const form = await this.findAccessibleForm(formId, userId);
+    const field = isValidId(fieldId)
+      ? await this.fields.findOne({ where: { id: fieldId, formId: form.id } })
+      : null;
+    if (!field) {
+      throw new NotFoundException(
+        `Field with ID ${fieldId} not found in form ${formId}`,
+      );
     }
-
-    // Create responses
-    const responses = submitFormDto.responses.map(response => ({
-      submission_id: submission.id,
-      field_id: response.field_id,
-      response: response.response,
-    }));
-
-    const { error: responsesError } = await this.databaseService.client
-      .from('submission_responses')
-      .insert(responses);
-
-    if (responsesError) {
-      this.logger.error(`Failed to save form responses: ${responsesError.message}`);
-      throw new InternalServerErrorException(`Failed to save form responses: ${responsesError.message}`);
-    }
-
-    return submission;
+    return field;
   }
-  
-  async submitPublicForm(formId: string, submitFormDto: SubmitFormDto): Promise<FormSubmission> {
-    this.logger.log('Starting public form submission process');
-    this.logger.debug('Form ID:', formId);
-    this.logger.debug('Raw submission data type:', typeof submitFormDto);
-    this.logger.debug('Raw submission data keys:', Object.keys(submitFormDto));
-    this.logger.debug('Raw submission data:', submitFormDto);
-    
-    // Ensure we have a valid submitFormDto with responses array
-    if (!submitFormDto) {
-      this.logger.error('submitFormDto is null or undefined');
-      throw new BadRequestException('Form submission data is required');
-    }
-    
-    if (!submitFormDto.responses) {
-      this.logger.error('submitFormDto.responses is null or undefined');
-      this.logger.debug('Full request body:', JSON.stringify(submitFormDto));
-      throw new BadRequestException('Responses array is required in submission data');
-    }
-    
-    if (!Array.isArray(submitFormDto.responses)) {
-      this.logger.error('submitFormDto.responses is not an array');
-      this.logger.debug('Actual type:', typeof submitFormDto.responses);
-      this.logger.debug('Value:', submitFormDto.responses);
-      throw new BadRequestException('Responses must be an array');
-    }
-    
-    if (submitFormDto.responses.length === 0) {
-      this.logger.error('submitFormDto.responses is an empty array');
-      throw new BadRequestException('At least one response is required');
-    }
-    
-    // Verify the form exists
-    this.logger.debug('Verifying form exists...');
-    const { data: form, error: formError } = await this.databaseService.client
-      .from('forms')
-      .select('*')
-      .eq('id', formId)
-      .single();
-      
-    if (formError || !form) {
-      this.logger.error(`Form not found: ${formError?.message}`);
-      this.logger.error('Form error details:', formError);
-      throw new NotFoundException(`Form with ID ${formId} not found`);
-    }
-    
-    this.logger.debug('Form found:', form);
 
-    // Create submission
-    this.logger.debug('Creating form submission...');
-    const { data: submission, error: submissionError } = await this.databaseService.client
-      .from('form_submissions')
-      .insert({ form_id: formId })
-      .select()
-      .single();
-
-    if (submissionError) {
-      this.logger.error(`Failed to create form submission: ${submissionError.message}`);
-      this.logger.error('Submission error details:', submissionError);
-      throw new InternalServerErrorException(`Failed to create form submission: ${submissionError.message}`);
-    }
-    
-    this.logger.debug('Form submission created:', submission);
-
-    // Create responses
-    this.logger.debug('Creating submission responses...');
-    const responses = submitFormDto.responses.map((response, index) => {
-      this.logger.debug(`Processing response ${index}:`, response);
-      
-      if (!response.field_id) {
-        this.logger.error(`Missing field_id in response at index ${index}`);
-        throw new BadRequestException(`Missing field_id in response at index ${index}`);
-      }
-      
-      if (response.response === undefined || response.response === null) {
-        this.logger.error(`Missing response value in response at index ${index}`);
-        throw new BadRequestException(`Missing response value in response at index ${index}`);
-      }
-      
-      return {
-        submission_id: submission.id,
-        field_id: response.field_id,
-        response: response.response,
-      };
+  private async listFields(formId: string): Promise<FormFieldJson[]> {
+    const fields = await this.fields.find({
+      where: { formId },
+      order: FIELD_ORDER,
     });
-    
-    this.logger.debug('Prepared responses for insertion:', responses);
-
-    const { error: responsesError } = await this.databaseService.client
-      .from('submission_responses')
-      .insert(responses);
-
-    if (responsesError) {
-      this.logger.error(`Failed to save form responses: ${responsesError.message}`);
-      this.logger.error('Response error details:', responsesError);
-      throw new InternalServerErrorException(`Failed to save form responses: ${responsesError.message}`);
-    }
-    
-    this.logger.log('Form submission completed successfully');
-    return submission;
+    return fields.map(toFieldJson);
   }
 
-  async getSubmission(id: string, userId: string): Promise<{
-    submission: FormSubmission;
-    responses: SubmissionResponse[];
-  }> {
-    // First check if user has access to this form
-    const { data: submission, error: submissionError } = await this.databaseService.client
-      .from('form_submissions')
-      .select('*, forms(*)')
-      .eq('id', id)
-      .single();
-
-    if (submissionError || !submission) {
-      this.logger.error(`Failed to fetch submission: ${submissionError?.message}`);
-      throw new NotFoundException(`Submission with ID ${id} not found`);
-    }
-
-    const form = await this.getForm(submission.form_id, userId);
-
-    const { data: responses, error: responsesError } = await this.databaseService.client
-      .from('submission_responses')
-      .select('*, form_fields(*)')
-      .eq('submission_id', id);
-
-    if (responsesError) {
-      this.logger.error(`Failed to fetch submission responses: ${responsesError.message}`);
-      throw new InternalServerErrorException(`Failed to fetch submission responses: ${responsesError.message}`);
-    }
-
+  private fieldFromDto(
+    formId: string,
+    dto: CreateFormFieldDto,
+  ): Partial<FormField> {
     return {
-      submission,
-      responses: responses || [],
+      formId,
+      label: dto.label,
+      fieldType: dto.field_type,
+      required: dto.required ?? false,
+      options: dto.options ?? null,
+      orderNumber: dto.order_number,
     };
   }
-  
-  async getPublicSubmission(id: string): Promise<{
-    submission: FormSubmission;
-    responses: SubmissionResponse[];
-  }> {
-    const { data: submission, error: submissionError } = await this.databaseService.client
-      .from('form_submissions')
-      .select('*, forms(*)')
-      .eq('id', id)
-      .single();
+}
 
-    if (submissionError || !submission) {
-      this.logger.error(`Failed to fetch submission: ${submissionError?.message}`);
-      throw new NotFoundException(`Submission with ID ${id} not found`);
-    }
-
-    const { data: responses, error: responsesError } = await this.databaseService.client
-      .from('submission_responses')
-      .select('*, form_fields(*)')
-      .eq('submission_id', id);
-
-    if (responsesError) {
-      this.logger.error(`Failed to fetch submission responses: ${responsesError.message}`);
-      throw new InternalServerErrorException(`Failed to fetch submission responses: ${responsesError.message}`);
-    }
-
-    return {
-      submission,
-      responses: responses || [],
-    };
-  }
-
-  async getFormSubmissions(formId: string, userId: string): Promise<FormSubmission[]> {
-    // First check if user has access to this form
-    const form = await this.getForm(formId, userId);
-
-    const { data, error } = await this.databaseService.client
-      .from('form_submissions')
-      .select('*')
-      .eq('form_id', formId)
-      .order('submitted_at', { ascending: false });
-
-    if (error) {
-      this.logger.error(`Failed to fetch form submissions: ${error.message}`);
-      throw new InternalServerErrorException(`Failed to fetch form submissions: ${error.message}`);
-    }
-
-    return data || [];
-  }
-
-  async deleteField(formId: string, fieldId: string, userId: string): Promise<void> {
-    // First check if user has access to this form
-    const form = await this.getForm(formId, userId);
-    
-    // Check if field exists and belongs to the form
-    const { data: field, error: fieldError } = await this.databaseService.client
-      .from('form_fields')
-      .select('*')
-      .eq('id', fieldId)
-      .eq('form_id', formId)
-      .single();
-      
-    if (fieldError || !field) {
-      this.logger.error(`Field not found: ${fieldError?.message}`);
-      throw new NotFoundException(`Field with ID ${fieldId} not found in form ${formId}`);
-    }
-    
-    // Delete the field
-    const { error } = await this.databaseService.client
-      .from('form_fields')
-      .delete()
-      .eq('id', fieldId);
-      
-    if (error) {
-      this.logger.error(`Failed to delete field: ${error.message}`);
-      throw new InternalServerErrorException(`Failed to delete field: ${error.message}`);
-    }
-  }
+function byFieldOrder(a: FormField, b: FormField): number {
+  return (a.orderNumber ?? 0) - (b.orderNumber ?? 0);
 }

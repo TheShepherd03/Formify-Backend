@@ -1,137 +1,88 @@
-import { Injectable, NotFoundException, UnauthorizedException, Logger } from '@nestjs/common';
-import { SupabaseClient } from '@supabase/supabase-js';
-import { DatabaseService } from '../database/database.service';
-import { UpdateProfileDto } from './dto/update-profile.dto';
-import { ChangePasswordDto } from './dto/change-password.dto';
+import {
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
+import { Not, Repository } from 'typeorm';
+import { BCRYPT_ROUNDS } from '../auth/auth.service';
+import { isValidId } from '../common/uuid';
+import { ChangePasswordDto } from './dto/change-password.dto';
+import { UpdateProfileDto } from './dto/update-profile.dto';
+import { User } from './entities/user.entity';
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  created_at: Date;
+}
+
+function toProfile(user: User): UserProfile {
+  return { id: user.id, email: user.email, created_at: user.createdAt };
+}
 
 @Injectable()
 export class UsersService {
-  private readonly logger = new Logger(UsersService.name);
-  
   constructor(
-    private readonly databaseService: DatabaseService
+    @InjectRepository(User) private readonly users: Repository<User>,
   ) {}
 
-  async getUserProfile(userId: string) {
-    this.logger.log(`Getting profile for user with ID: ${userId}`);
-    
-    const { data, error } = await this.databaseService.client
-      .from('users')
-      .select('id, email, created_at')
-      .eq('id', userId)
-      .single();
-
-    if (error) {
-      this.logger.error(`Error fetching user profile: ${JSON.stringify(error)}`);
-      throw new NotFoundException(`User not found: ${error.message}`);
-    }
-    
-    if (!data) {
-      this.logger.error(`No user found with ID: ${userId}`);
-      throw new NotFoundException('User not found');
-    }
-    
-    this.logger.log(`Successfully retrieved user profile: ${JSON.stringify(data)}`);
-    
-
-    return data;
+  async getUserProfile(userId: string): Promise<UserProfile> {
+    return toProfile(await this.findUser(userId));
   }
 
-  async updateProfile(userId: string, updateProfileDto: UpdateProfileDto) {
-    this.logger.log(`Updating profile for user with ID: ${userId}`);
-    this.logger.log(`Update data: ${JSON.stringify(updateProfileDto)}`);
-    // First check if email is already taken by another user
-    if (updateProfileDto.email) {
-      const { data: existingUser } = await this.databaseService.client
-        .from('users')
-        .select('id')
-        .eq('email', updateProfileDto.email)
-        .neq('id', userId)
-        .single();
+  async updateProfile(
+    userId: string,
+    { email }: UpdateProfileDto,
+  ): Promise<UserProfile> {
+    const user = await this.findUser(userId);
 
-      if (existingUser) {
-        throw new UnauthorizedException('Email is already in use by another account');
-      }
+    if (await this.users.exists({ where: { email, id: Not(userId) } })) {
+      // 401 is kept for compatibility with the original API contract.
+      throw new UnauthorizedException(
+        'Email is already in use by another account',
+      );
     }
 
-    const { data, error } = await this.databaseService.client
-      .from('users')
-      .update({
-        email: updateProfileDto.email,
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', userId)
-      .select('id, email, created_at')
-      .single();
-
-    if (error) {
-      this.logger.error(`Error updating user profile: ${JSON.stringify(error)}`);
-      throw new NotFoundException(`Failed to update user profile: ${error.message}`);
-    }
-    
-    if (!data) {
-      this.logger.error(`No user found with ID: ${userId}`);
-      throw new NotFoundException('Failed to update user profile');
-    }
-    
-    this.logger.log(`Successfully updated user profile: ${JSON.stringify(data)}`);
-
-    return data;
+    user.email = email;
+    return toProfile(await this.users.save(user));
   }
 
-  async changePassword(userId: string, changePasswordDto: ChangePasswordDto) {
-    this.logger.log(`Changing password for user with ID: ${userId}`);
-    // Get the current user to verify the current password
-    const { data: user, error: userError } = await this.databaseService.client
-      .from('users')
-      .select('password')
-      .eq('id', userId)
-      .single();
+  async changePassword(
+    userId: string,
+    { currentPassword, newPassword }: ChangePasswordDto,
+  ): Promise<{ message: string }> {
+    const user = await this.findUser(userId, true);
 
-    if (userError) {
-      this.logger.error(`Error fetching user: ${JSON.stringify(userError)}`);
-      throw new NotFoundException(`User not found: ${userError.message}`);
-    }
-    
-    if (!user) {
-      this.logger.error(`No user found with ID: ${userId}`);
-      throw new NotFoundException('User not found');
-    }
-
-    // Verify the current password
-    const isPasswordValid = await bcrypt.compare(
-      changePasswordDto.currentPassword,
-      user.password
-    );
-
-    if (!isPasswordValid) {
-      this.logger.warn(`Invalid current password for user with ID: ${userId}`);
+    if (!(await bcrypt.compare(currentPassword, user.password))) {
       throw new UnauthorizedException('Current password is incorrect');
     }
-    
-    this.logger.log('Current password verified successfully');
 
-    // Hash the new password
-    const saltRounds = 10;
-    const hashedPassword = await bcrypt.hash(changePasswordDto.newPassword, saltRounds);
-
-    // Update the password
-    const { error } = await this.databaseService.client
-      .from('users')
-      .update({
-        password: hashedPassword,
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', userId);
-
-    if (error) {
-      this.logger.error(`Error updating password: ${JSON.stringify(error)}`);
-      throw new NotFoundException(`Failed to update password: ${error.message}`);
-    }
-    
-    this.logger.log('Password updated successfully');
-
+    await this.users.update(
+      { id: userId },
+      { password: await bcrypt.hash(newPassword, BCRYPT_ROUNDS) },
+    );
     return { message: 'Password updated successfully' };
+  }
+
+  private async findUser(userId: string, withPassword = false): Promise<User> {
+    const user = isValidId(userId)
+      ? await this.users.findOne({
+          where: { id: userId },
+          select: {
+            id: true,
+            email: true,
+            createdAt: true,
+            updatedAt: true,
+            isAdmin: true,
+            password: withPassword,
+          },
+        })
+      : null;
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+    return user;
   }
 }

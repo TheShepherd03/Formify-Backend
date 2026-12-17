@@ -1,44 +1,40 @@
-import { Body, Controller, Get, Post, Put, UseGuards, Logger } from '@nestjs/common';
-import { UsersService } from './users.service';
-import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { Body, Controller, Get, Post, Put, UseGuards } from '@nestjs/common';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
-import { UpdateProfileDto } from './dto/update-profile.dto';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { AuthenticatedUser } from '../auth/interfaces/user.interface';
 import { ChangePasswordDto } from './dto/change-password.dto';
+import { UpdateProfileDto } from './dto/update-profile.dto';
+import { UsersService } from './users.service';
 
 @Controller('users')
+@UseGuards(JwtAuthGuard)
 export class UsersController {
-  private readonly logger = new Logger(UsersController.name);
   constructor(private readonly usersService: UsersService) {}
 
-  @UseGuards(JwtAuthGuard)
   @Get('profile')
-  async getProfile(@CurrentUser() user: any) {
-    this.logger.log(`Getting profile for user with ID: ${user.sub}`);
+  getProfile(@CurrentUser() user: AuthenticatedUser) {
     return this.usersService.getUserProfile(user.sub);
   }
 
-  @UseGuards(JwtAuthGuard)
   @Put('profile')
-  async updateProfile(
-    @CurrentUser() user: any,
+  updateProfile(
+    @CurrentUser() user: AuthenticatedUser,
     @Body() updateProfileDto: UpdateProfileDto,
   ) {
     return this.usersService.updateProfile(user.sub, updateProfileDto);
   }
 
-  @UseGuards(JwtAuthGuard)
   @Post('change-password')
-  async changePassword(
-    @CurrentUser() user: any,
+  changePassword(
+    @CurrentUser() user: AuthenticatedUser,
     @Body() changePasswordDto: ChangePasswordDto,
   ) {
     return this.usersService.changePassword(user.sub, changePasswordDto);
   }
 
-  @UseGuards(JwtAuthGuard)
+  /** Lightweight token check kept from the original API. */
   @Get('debug')
-  async debugUser(@CurrentUser() user: any) {
-    this.logger.log(`Debug endpoint called with user: ${JSON.stringify(user)}`);
+  debugUser(@CurrentUser() user: AuthenticatedUser) {
     return { message: 'Auth working', user };
   }
 }
