@@ -1,4 +1,9 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
@@ -7,7 +12,11 @@ import {
   MockRepository,
 } from '../../test/utils/mock-repository';
 import { User } from './entities/user.entity';
-import { UsersService } from './users.service';
+import {
+  DEMO_EMAIL_LOCKED,
+  DEMO_PASSWORD_LOCKED,
+  UsersService,
+} from './users.service';
 
 const USER_ID = '7d3c1f1e-2b8a-4c55-9a7e-0f6b1b6f2a11';
 const createdAt = new Date('2026-01-01T00:00:00.000Z');
@@ -88,6 +97,45 @@ describe('UsersService', () => {
       ).rejects.toThrow('Email is already in use by another account');
       expect(users.save).not.toHaveBeenCalled();
     });
+  });
+
+  describe('the shared demo account', () => {
+    beforeEach(() => {
+      users.findOne!.mockResolvedValue({
+        id: USER_ID,
+        email: 'demo@formify.app',
+        isDemo: true,
+        password: 'irrelevant-hash',
+      });
+    });
+
+    it('cannot change its email (403)', async () => {
+      const attempt = service.updateProfile(USER_ID, {
+        email: 'mine@example.com',
+      });
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toThrow(DEMO_EMAIL_LOCKED);
+      expect(users.save).not.toHaveBeenCalled();
+    });
+
+    it('cannot change its password (403)', async () => {
+      const attempt = service.changePassword(USER_ID, {
+        currentPassword: 'anything',
+        newPassword: 'brand-new-pass',
+      });
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toThrow(DEMO_PASSWORD_LOCKED);
+      expect(users.update).not.toHaveBeenCalled();
+    });
+  });
+
+  it('does not let a regular user take the demo email', async () => {
+    users.findOne!.mockResolvedValue({ id: USER_ID, email: 'a@b.c' });
+    users.exists!.mockResolvedValue(false);
+    await expect(
+      service.updateProfile(USER_ID, { email: 'demo@formify.app' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(users.save).not.toHaveBeenCalled();
   });
 
   describe('changePassword', () => {

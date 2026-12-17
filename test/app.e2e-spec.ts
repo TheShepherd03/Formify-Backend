@@ -123,13 +123,14 @@ describe('Formify API (e2e)', () => {
   });
 
   describe('database', () => {
-    it('runs the initial migration on startup', async () => {
+    it('runs the migrations on startup', async () => {
       const ds = app.get(DataSource);
       const migrations = await ds.query<{ name: string }[]>(
         'SELECT name FROM typeorm_migrations',
       );
       expect(migrations.map((m) => m.name)).toEqual([
         'InitialSchema1765929600000',
+        'AddUserIsDemo1797465600000',
       ]);
     });
 
@@ -209,6 +210,15 @@ describe('Formify API (e2e)', () => {
         .send({ ...owner, password: 'wrong-password' })
         .expect(401)
         .expect((res) => expect(res.body.message).toBe('Invalid credentials')));
+
+    it('reserves the demo account email', () =>
+      request(http)
+        .post('/api/auth/signup')
+        .send({ email: 'Demo@Formify.app', password: 'secret123' })
+        .expect(409)
+        .expect((res) =>
+          expect(res.body.message).toBe('This email address is reserved'),
+        ));
 
     it('rejects an unknown email with 401', () =>
       request(http)
@@ -574,6 +584,198 @@ describe('Formify API (e2e)', () => {
       await request(http)
         .get(`/api/forms/submissions/${submissionId}`)
         .expect(404);
+    });
+  });
+  describe('demo account', () => {
+    const DEMO_EMAIL = 'demo@formify.app';
+    const SAMPLE_FORMS = [
+      'Customer Feedback',
+      'Event Registration',
+      'Job Application',
+    ];
+    let demoToken: string;
+
+    const demoLogin = () => request(http).post('/api/auth/demo').expect(200);
+    const listForms = async (token: string) =>
+      (await request(http).get('/api/forms').set(auth(token)).expect(200))
+        .body as FormBody[];
+
+    it('signs in to the demo account like /auth/login does', async () => {
+      const res = await demoLogin();
+      expect(keysOf(res.body as object)).toEqual(['message', 'token', 'user']);
+      expect(res.body.user).toEqual({ email: DEMO_EMAIL });
+      expect(res.body.message).toEqual(expect.any(String));
+      demoToken = res.body.token as string;
+
+      const me = await request(http)
+        .get('/api/auth/me')
+        .set(auth(demoToken))
+        .expect(200);
+      expect(me.body.user.email).toBe(DEMO_EMAIL);
+    });
+
+    it('stores an unguessable bcrypt hash and flags the user', async () => {
+      const ds = app.get(DataSource);
+      const [row] = await ds.query<{ password: string; is_demo: boolean }[]>(
+        'SELECT password, is_demo FROM users WHERE email = $1',
+        [DEMO_EMAIL],
+      );
+      expect(row.is_demo).toBe(true);
+      expect(row.password).toMatch(/^\$2[aby]\$\d{2}\$.{53}$/);
+
+      await request(http)
+        .post('/api/auth/login')
+        .send({ email: DEMO_EMAIL, password: 'demo' })
+        .expect(401);
+    });
+
+    it('seeds realistic sample forms with fields and submissions', async () => {
+      const forms = await listForms(demoToken);
+      expect(forms.map((f) => f.name).sort()).toEqual(SAMPLE_FORMS);
+
+      const usedTypes = new Set<string>();
+      const days = new Set<string>();
+      for (const form of forms) {
+        const withFields = await request(http)
+          .get(`/api/forms/${form.id}/with-fields`)
+          .set(auth(demoToken))
+          .expect(200);
+        const formFields = withFields.body.fields as FieldBody[];
+        expect(formFields.length).toBeGreaterThanOrEqual(5);
+        formFields.forEach((f) => usedTypes.add(f.field_type));
+
+        const subs = await request(http)
+          .get(`/api/forms/${form.id}/submissions`)
+          .set(auth(demoToken))
+          .expect(200);
+        const list = subs.body as { id: string; submitted_at: string }[];
+        expect(list.length).toBeGreaterThanOrEqual(8);
+        expect(list.length).toBeLessThanOrEqual(15);
+        list.forEach((s) => {
+          expect(new Date(s.submitted_at).getTime()).toBeLessThanOrEqual(
+            Date.now(),
+          );
+          days.add(s.submitted_at.slice(0, 10));
+        });
+
+        // The analytics page reads each submission's answers.
+        const detail = await request(http)
+          .get(`/api/forms/submissions/${list[0].id}`)
+          .expect(200);
+        expect(detail.body.submission.forms.id).toBe(form.id);
+        expect(detail.body.responses.length).toBeGreaterThanOrEqual(4);
+      }
+      expect([...usedTypes].sort()).toEqual([
+        'checkbox',
+        'date',
+        'dropdown',
+        'email',
+        'number',
+        'radio',
+        'text',
+      ]);
+      expect(days.size).toBeGreaterThanOrEqual(5);
+    });
+
+    it('is idempotent, also under concurrent requests', async () => {
+      const before = await listForms(demoToken);
+      const results = await Promise.all([demoLogin(), demoLogin()]);
+      results.forEach((res) =>
+        expect(res.body.user).toEqual({ email: DEMO_EMAIL }),
+      );
+
+      const after = await listForms(demoToken);
+      expect(after.map((f) => f.id).sort()).toEqual(
+        before.map((f) => f.id).sort(),
+      );
+      const ds = app.get(DataSource);
+      const users = await ds.query<unknown[]>(
+        'SELECT id FROM users WHERE email = $1',
+        [DEMO_EMAIL],
+      );
+      expect(users).toHaveLength(1);
+    });
+
+    it('lets the demo user manage forms and re-seeds only deleted samples', async () => {
+      const own = await request(http)
+        .post('/api/forms')
+        .set(auth(demoToken))
+        .send({ name: 'My own form', fields: [] })
+        .expect(201);
+      const forms = await listForms(demoToken);
+      const feedback = forms.find((f) => f.name === 'Customer Feedback')!;
+      const kept = forms.filter((f) => f.id !== feedback.id);
+
+      await request(http)
+        .delete(`/api/forms/${feedback.id}`)
+        .set(auth(demoToken))
+        .expect(204);
+      await demoLogin();
+
+      const after = await listForms(demoToken);
+      expect(after).toHaveLength(forms.length);
+      expect(after.map((f) => f.id)).toEqual(
+        expect.arrayContaining(kept.map((f) => f.id)),
+      );
+      expect(after.map((f) => f.id)).toContain(own.body.form.id);
+      const reseeded = after.find((f) => f.name === 'Customer Feedback')!;
+      expect(reseeded.id).not.toBe(feedback.id);
+    });
+
+    it('forbids changing the demo email or password (403)', async () => {
+      await request(http)
+        .put('/api/users/profile')
+        .set(auth(demoToken))
+        .send({ email: 'mine@example.com' })
+        .expect(403)
+        .expect((res) =>
+          expect(res.body.message).toMatch(/demo account cannot change/i),
+        );
+      await request(http)
+        .post('/api/users/change-password')
+        .set(auth(demoToken))
+        .send({ currentPassword: 'anything', newPassword: 'new-secret-1' })
+        .expect(403)
+        .expect((res) =>
+          expect(res.body.message).toMatch(/demo account cannot change/i),
+        );
+
+      const profile = await request(http)
+        .get('/api/users/profile')
+        .set(auth(demoToken))
+        .expect(200);
+      expect(profile.body.email).toBe(DEMO_EMAIL);
+    });
+
+    it('moves stale sample submissions back into the recent past', async () => {
+      const ds = app.get(DataSource);
+      await ds.query(
+        `UPDATE form_submissions SET submitted_at = submitted_at - $1::interval
+         WHERE form_id IN (SELECT f.id FROM forms f JOIN users u ON u.id = f.user_id WHERE u.email = $2)`,
+        ['45 days', DEMO_EMAIL],
+      );
+      await demoLogin();
+
+      const rows = await ds.query<{ submitted_at: Date }[]>(
+        `SELECT s.submitted_at FROM form_submissions s
+         JOIN forms f ON f.id = s.form_id JOIN users u ON u.id = f.user_id
+         WHERE u.email = $1`,
+        [DEMO_EMAIL],
+      );
+      const times = rows.map((r) => new Date(r.submitted_at).getTime());
+      const day = 24 * 60 * 60 * 1000;
+      expect(Math.max(...times)).toBeGreaterThan(Date.now() - 2 * day);
+      expect(Math.max(...times)).toBeLessThanOrEqual(Date.now());
+      expect(Math.min(...times)).toBeGreaterThan(Date.now() - 15 * day);
+    });
+
+    it('does not let other users take the demo email or see demo forms', async () => {
+      await request(http)
+        .put('/api/users/profile')
+        .set(auth(strangerToken))
+        .send({ email: DEMO_EMAIL })
+        .expect(409);
+      expect(await listForms(strangerToken)).toEqual([]);
     });
   });
 });

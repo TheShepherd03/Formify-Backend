@@ -6,6 +6,7 @@ import { Form } from '../forms/entities/form.entity';
 import { SubmissionResponse } from '../forms/entities/submission-response.entity';
 import { User } from '../users/entities/user.entity';
 import { InitialSchema1765929600000 } from './migrations/1765929600000-InitialSchema';
+import { AddUserIsDemo1797465600000 } from './migrations/1797465600000-AddUserIsDemo';
 
 /**
  * Entities and migrations are listed explicitly (no glob patterns) so the app
@@ -18,7 +19,10 @@ export const ENTITIES = [
   FormSubmission,
   SubmissionResponse,
 ];
-export const MIGRATIONS = [InitialSchema1765929600000];
+export const MIGRATIONS = [
+  InitialSchema1765929600000,
+  AddUserIsDemo1797465600000,
+];
 
 export function buildDataSourceOptions(database: {
   url: string;

@@ -20,6 +20,7 @@ src/
 ├── database/             TypeORM options, CLI data source, migrations
 ├── auth/                 Sign-up / login, JWT strategy and guard
 ├── users/                User entity, profile and password management
+├── demo/                 Shared demo account and its sample data
 └── forms/                Forms, fields, public submissions
     ├── entities/         Form, FormField, FormSubmission, SubmissionResponse
     ├── dto/              Request validation
@@ -51,12 +52,13 @@ Validation errors return `400` with Nest's standard error body
 | --- | --- | --- | --- | --- |
 | GET | `/api` | – | – | `200` `Hello World!` (text) |
 | GET | `/api/health` | – | – | `200` `{ status: "ok", database: "up" }` |
-| POST | `/api/auth/signup` | – | `{ email, password (min 6) }` | `201` `{ token, user: { email }, message }`; `409` if the email exists |
+| POST | `/api/auth/signup` | – | `{ email, password (min 6) }` | `201` `{ token, user: { email }, message }`; `409` if the email exists or is reserved |
 | POST | `/api/auth/login` | – | `{ email, password }` | `200` `{ token, user: { email }, message }`; `401` invalid credentials |
+| POST | `/api/auth/demo` | – | – | `200` `{ token, user: { email }, message }` for the shared demo account (see below) |
 | GET | `/api/auth/me` | JWT | – | `200` `{ user: { sub, email } }` |
 | GET | `/api/users/profile` | JWT | – | `200` `{ id, email, created_at }` |
-| PUT | `/api/users/profile` | JWT | `{ email, name? }` | `200` `{ id, email, created_at }`; `401` if the email is taken |
-| POST | `/api/users/change-password` | JWT | `{ currentPassword, newPassword (min 8) }` | `201` `{ message }`; `401` wrong current password |
+| PUT | `/api/users/profile` | JWT | `{ email, name? }` | `200` `{ id, email, created_at }`; `409` if the email is taken; `403` for the demo account |
+| POST | `/api/users/change-password` | JWT | `{ currentPassword, newPassword (min 8) }` | `201` `{ message }`; `400` wrong current password; `403` for the demo account |
 | GET | `/api/users/debug` | JWT | – | `200` `{ message: "Auth working", user: { sub, email } }` |
 | GET | `/api/forms` | JWT | – | `200` `Form[]` (newest first) |
 | POST | `/api/forms` | JWT | `{ name, description?, fields?: FieldInput[] }` | `201` `{ form: Form, fields: Field[] }` |
@@ -99,6 +101,28 @@ Notes:
   stripped by the validation pipe.
 - To make a user an admin, run
   `UPDATE users SET is_admin = true WHERE email = '...';` against the database.
+
+## Demo account
+
+`POST /api/auth/demo` backs the frontend's **Try the demo** button: it signs
+visitors in to one shared account, `demo@formify.app`, without a password.
+
+- The account is created on first use (`users.is_demo = true`). Its password
+  is the bcrypt hash of random bytes generated at that moment, so nobody can
+  log in to it through `/api/auth/login`; there is no demo password anywhere.
+- On each call, any of the three sample forms (Customer Feedback, Event
+  Registration, Job Application) that is missing is seeded again, with text,
+  email, number, date, radio, dropdown and checkbox fields and 9-14
+  submissions spread over the last two weeks. Visitors can create, edit and
+  delete forms; deleted samples come back on the next demo login, other forms
+  are left alone. When the newest demo submission is more than two days old,
+  all of them are moved forward by whole days so the analytics charts stay
+  populated.
+- Seeding runs in a transaction holding a row lock on the demo user, and the
+  unique email index resolves concurrent first-time creation, so simultaneous
+  clicks never duplicate anything.
+- The demo user cannot change its email or password (`403`), and nobody can
+  sign up as, or switch their email to, `demo@formify.app` (`409`).
 
 ## Running locally
 
@@ -158,8 +182,9 @@ npm run build
 
 The e2e suite covers sign-up, login, auth failures, form and field CRUD,
 access control, the public form, submitting responses, listing submissions,
-the submission detail used for analytics, profile and password changes, and
-the Vercel handler itself.
+the submission detail used for analytics, profile and password changes, the
+demo account (seeding, idempotency, re-seeding, locked profile) and the Vercel
+handler itself.
 
 By default it runs against an in-memory PostgreSQL emulation
 ([pg-mem](https://github.com/oguimbal/pg-mem)), so it needs no database. To run

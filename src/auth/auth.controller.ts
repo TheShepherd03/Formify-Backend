@@ -7,6 +7,7 @@ import {
   Post,
   UseGuards,
 } from '@nestjs/common';
+import { DemoService } from '../demo/demo.service';
 import { AuthService } from './auth.service';
 import { CurrentUser } from './decorators/current-user.decorator';
 import { AuthResponseDto, LoginDto, SignupDto } from './dto/auth.dto';
@@ -15,7 +16,10 @@ import { AuthenticatedUser } from './interfaces/user.interface';
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly demoService: DemoService,
+  ) {}
 
   @Post('signup')
   signup(@Body() signupDto: SignupDto): Promise<AuthResponseDto> {
@@ -26,6 +30,17 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   login(@Body() loginDto: LoginDto): Promise<AuthResponseDto> {
     return this.authService.login(loginDto);
+  }
+
+  /**
+   * "Try the demo": signs in to the shared demo account, creating it and its
+   * sample forms on first use. Same response shape as /auth/login.
+   */
+  @Post('demo')
+  @HttpCode(HttpStatus.OK)
+  async demo(): Promise<AuthResponseDto> {
+    const user = await this.demoService.ensureDemoAccount();
+    return this.authService.demoSession(user);
   }
 
   @Get('me')

@@ -3,15 +3,22 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
 import { Not, Repository } from 'typeorm';
 import { BCRYPT_ROUNDS } from '../auth/auth.service';
 import { isValidId } from '../common/uuid';
+import { DEMO_EMAIL_RESERVED, isDemoEmail } from '../demo/demo.constants';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { User } from './entities/user.entity';
+
+export const DEMO_EMAIL_LOCKED =
+  'The shared demo account cannot change its email. Sign up for your own account to try this.';
+export const DEMO_PASSWORD_LOCKED =
+  'The shared demo account cannot change its password. Sign up for your own account to try this.';
 
 export interface UserProfile {
   id: string;
@@ -38,6 +45,12 @@ export class UsersService {
     { email }: UpdateProfileDto,
   ): Promise<UserProfile> {
     const user = await this.findUser(userId);
+    if (user.isDemo) {
+      throw new ForbiddenException(DEMO_EMAIL_LOCKED);
+    }
+    if (isDemoEmail(email)) {
+      throw new ConflictException(DEMO_EMAIL_RESERVED);
+    }
 
     if (await this.users.exists({ where: { email, id: Not(userId) } })) {
       throw new ConflictException('Email is already in use by another account');
@@ -52,6 +65,9 @@ export class UsersService {
     { currentPassword, newPassword }: ChangePasswordDto,
   ): Promise<{ message: string }> {
     const user = await this.findUser(userId, true);
+    if (user.isDemo) {
+      throw new ForbiddenException(DEMO_PASSWORD_LOCKED);
+    }
 
     if (!(await bcrypt.compare(currentPassword, user.password))) {
       throw new BadRequestException('Current password is incorrect');
@@ -74,6 +90,7 @@ export class UsersService {
             createdAt: true,
             updatedAt: true,
             isAdmin: true,
+            isDemo: true,
             password: withPassword,
           },
         })

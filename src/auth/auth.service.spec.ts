@@ -69,6 +69,13 @@ describe('AuthService', () => {
       expect(users.save).not.toHaveBeenCalled();
     });
 
+    it('reserves the demo account email, whatever its case', async () => {
+      await expect(
+        service.signup({ email: ' DEMO@formify.app', password: 'secret123' }),
+      ).rejects.toThrow('This email address is reserved');
+      expect(users.save).not.toHaveBeenCalled();
+    });
+
     it('maps a unique-constraint race to a conflict', async () => {
       users.exists!.mockResolvedValue(false);
       users.save!.mockRejectedValue(
@@ -123,6 +130,22 @@ describe('AuthService', () => {
         service.login({ email: 'ghost@example.com', password: 'secret123' }),
       ).rejects.toThrow('Invalid credentials');
       expect(jwt.sign).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('demoSession', () => {
+    it('returns the same shape as login', () => {
+      expect(
+        service.demoSession({ id: 'demo-1', email: 'demo@formify.app' }),
+      ).toEqual({
+        token: 'signed.jwt.token',
+        user: { email: 'demo@formify.app' },
+        message: 'Demo login successful',
+      });
+      expect(jwt.sign).toHaveBeenCalledWith({
+        sub: 'demo-1',
+        email: 'demo@formify.app',
+      });
     });
   });
 });

@@ -8,6 +8,7 @@ import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
 import { QueryFailedError, Repository } from 'typeorm';
+import { DEMO_EMAIL_RESERVED, isDemoEmail } from '../demo/demo.constants';
 import { User } from '../users/entities/user.entity';
 import { AuthResponseDto, LoginDto, SignupDto } from './dto/auth.dto';
 import { JwtPayload } from './interfaces/user.interface';
@@ -25,6 +26,9 @@ export class AuthService {
   ) {}
 
   async signup({ email, password }: SignupDto): Promise<AuthResponseDto> {
+    if (isDemoEmail(email)) {
+      throw new ConflictException(DEMO_EMAIL_RESERVED);
+    }
     if (await this.users.exists({ where: { email } })) {
       throw new ConflictException('User with this email already exists');
     }
@@ -69,13 +73,22 @@ export class AuthService {
     };
   }
 
+  /** Issues a session for the shared demo account (see DemoService). */
+  demoSession(user: Pick<User, 'id' | 'email'>): AuthResponseDto {
+    return {
+      token: this.signToken(user),
+      user: { email: user.email },
+      message: 'Demo login successful',
+    };
+  }
+
   private signToken(user: Pick<User, 'id' | 'email'>): string {
     const payload: JwtPayload = { sub: user.id, email: user.email };
     return this.jwtService.sign(payload);
   }
 }
 
-function isUniqueViolation(error: unknown): boolean {
+export function isUniqueViolation(error: unknown): boolean {
   return (
     error instanceof QueryFailedError &&
     (error.driverError as { code?: string } | undefined)?.code ===
