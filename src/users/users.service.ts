@@ -1,7 +1,8 @@
 import {
   Injectable,
   NotFoundException,
-  UnauthorizedException,
+  BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
@@ -39,10 +40,7 @@ export class UsersService {
     const user = await this.findUser(userId);
 
     if (await this.users.exists({ where: { email, id: Not(userId) } })) {
-      // 401 is kept for compatibility with the original API contract.
-      throw new UnauthorizedException(
-        'Email is already in use by another account',
-      );
+      throw new ConflictException('Email is already in use by another account');
     }
 
     user.email = email;
@@ -56,7 +54,7 @@ export class UsersService {
     const user = await this.findUser(userId, true);
 
     if (!(await bcrypt.compare(currentPassword, user.password))) {
-      throw new UnauthorizedException('Current password is incorrect');
+      throw new BadRequestException('Current password is incorrect');
     }
 
     await this.users.update(

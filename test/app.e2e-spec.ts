@@ -518,7 +518,7 @@ describe('Formify API (e2e)', () => {
         .put('/api/users/profile')
         .set(auth(ownerToken))
         .send({ email: stranger.email })
-        .expect(401);
+        .expect(409);
 
       const res = await request(http)
         .put('/api/users/profile')
@@ -534,7 +534,7 @@ describe('Formify API (e2e)', () => {
         .post('/api/users/change-password')
         .set(auth(ownerToken))
         .send({ currentPassword: 'wrong-one', newPassword: 'new-secret-1' })
-        .expect(401);
+        .expect(400);
 
       await request(http)
         .post('/api/users/change-password')
